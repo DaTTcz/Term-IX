@@ -37,6 +37,9 @@ pub enum FtpCommand {
     List(String),
     Download { remote: String, local: PathBuf },
     Upload { local: PathBuf, remote: String },
+    /// Vic vybranych souboru najednou - (lokalni soubor, vzdalena cesta);
+    /// prubeh `DirProgress`, na konci souhrn `FilesUploaded`.
+    UploadFiles { files: Vec<(PathBuf, String)>, remote_dir: String },
     DownloadDir { remote: String, local: PathBuf },
     UploadDir { local: PathBuf, remote: String },
     Rename { from: String, to: String },
@@ -54,8 +57,13 @@ pub enum FtpEvent {
     Downloaded { remote: String, local: PathBuf },
     Uploaded { local: PathBuf, remote: String },
     DirProgress { done: usize, total: usize },
-    DirDownloaded { remote: String, local: PathBuf, count: usize },
-    DirUploaded { local: PathBuf, remote: String, count: usize },
+    /// Souhrn hromadneho prenosu: `ok` z `total` souboru proslo, `failed`
+    /// = (cesta, chyba) tech, ktere selhaly (prenos pri chybe jednoho
+    /// souboru nekonci - stejne jako `termx-ssh::sftp`).
+    DirDownloaded { remote: String, local: PathBuf, ok: usize, total: usize, failed: Vec<(String, String)> },
+    DirUploaded { local: PathBuf, remote: String, ok: usize, total: usize, failed: Vec<(String, String)> },
+    /// Souhrn [`FtpCommand::UploadFiles`].
+    FilesUploaded { remote_dir: String, ok: usize, total: usize, failed: Vec<(String, String)> },
     Renamed { from: String, to: String },
     Deleted { path: String },
     Created { path: String },
@@ -153,17 +161,29 @@ fn run_session(session: Session, cmd_rx: mpsc::Receiver<FtpCommand>, event_tx: m
                     let _ = event_tx.send(FtpEvent::Error(e));
                 }
             },
+            FtpCommand::UploadFiles { files, remote_dir } => {
+                let total = files.len();
+                let mut failed: Vec<(String, String)> = Vec::new();
+                for (idx, (local, remote)) in files.iter().enumerate() {
+                    if let Err(e) = upload_file(&mut stream, local, remote) {
+                        failed.push((local.display().to_string(), e));
+                    }
+                    let _ = event_tx.send(FtpEvent::DirProgress { done: idx + 1, total });
+                }
+                let ok = total - failed.len();
+                let _ = event_tx.send(FtpEvent::FilesUploaded { remote_dir, ok, total, failed });
+            }
             FtpCommand::DownloadDir { remote, local } => match download_dir(&mut stream, &remote, &local, &event_tx) {
-                Ok(count) => {
-                    let _ = event_tx.send(FtpEvent::DirDownloaded { remote, local, count });
+                Ok((ok, total, failed)) => {
+                    let _ = event_tx.send(FtpEvent::DirDownloaded { remote, local, ok, total, failed });
                 }
                 Err(e) => {
                     let _ = event_tx.send(FtpEvent::Error(e));
                 }
             },
             FtpCommand::UploadDir { local, remote } => match upload_dir(&mut stream, &local, &remote, &event_tx) {
-                Ok(count) => {
-                    let _ = event_tx.send(FtpEvent::DirUploaded { local, remote, count });
+                Ok((ok, total, failed)) => {
+                    let _ = event_tx.send(FtpEvent::DirUploaded { local, remote, ok, total, failed });
                 }
                 Err(e) => {
                     let _ = event_tx.send(FtpEvent::Error(e));
@@ -178,13 +198,15 @@ fn run_session(session: Session, cmd_rx: mpsc::Receiver<FtpCommand>, event_tx: m
                 }
             },
             FtpCommand::Delete { path, is_dir } => {
-                let result = if is_dir { stream.rmdir(path.as_str()) } else { stream.rm(path.as_str()) };
+                // Slozka se maze VCETNE OBSAHU (FTP `RMD` stejne jako SFTP
+                // umi jen prazdnou), viz `remove_dir_tree`.
+                let result = if is_dir { remove_dir_tree(&mut stream, &path) } else { stream.rm(path.as_str()).map_err(|e| e.to_string()) };
                 match result {
                     Ok(()) => {
                         let _ = event_tx.send(FtpEvent::Deleted { path });
                     }
                     Err(e) => {
-                        let _ = event_tx.send(FtpEvent::Error(e.to_string()));
+                        let _ = event_tx.send(FtpEvent::Error(e));
                     }
                 }
             }
@@ -409,25 +431,70 @@ fn collect_local_files(local_root: &Path) -> Result<Vec<(String, bool)>, String>
     Ok(result)
 }
 
-fn download_dir(stream: &mut RustlsFtpStream, remote_root: &str, local_root: &Path, event_tx: &mpsc::Sender<FtpEvent>) -> Result<usize, String> {
+/// Smaze vzdalenou slozku `root` vcetne obsahu: nejdriv vsechny soubory
+/// (vc. symlinku - `collect_remote_files` je nebere jako slozky, takze se
+/// do cile odkazu neleze), pak slozky od nejhlubsi a nakonec `root`.
+/// `collect_remote_files` vraci slozku vzdy pred jejim obsahem, takze
+/// obracene poradi slozek = potomci pred rodici.
+fn remove_dir_tree(stream: &mut RustlsFtpStream, root: &str) -> Result<(), String> {
+    let entries = collect_remote_files(stream, root)?;
+    for (rel, is_dir) in &entries {
+        if !*is_dir {
+            let p = remote_path_for(root, rel);
+            stream.rm(p.as_str()).map_err(|e| format!("nelze smazat „{p}“: {e}"))?;
+        }
+    }
+    for (rel, is_dir) in entries.iter().rev() {
+        if *is_dir {
+            let p = remote_path_for(root, rel);
+            stream.rmdir(p.as_str()).map_err(|e| format!("nelze smazat složku „{p}“: {e}"))?;
+        }
+    }
+    stream.rmdir(root).map_err(|e| format!("nelze smazat složku „{root}“: {e}"))?;
+    Ok(())
+}
+
+/// Vysledek hromadneho prenosu: (uspesne soubory, soubory celkem,
+/// selhane (cesta, chyba)). Slozky se do poctu nezapocitavaji.
+type TransferSummary = (usize, usize, Vec<(String, String)>);
+
+fn download_dir(
+    stream: &mut RustlsFtpStream,
+    remote_root: &str,
+    local_root: &Path,
+    event_tx: &mpsc::Sender<FtpEvent>,
+) -> Result<TransferSummary, String> {
     let entries = collect_remote_files(stream, remote_root)?;
+    std::fs::create_dir_all(local_root).map_err(|e| e.to_string())?;
     let total = entries.len();
+    let total_files = entries.iter().filter(|(_, d)| !*d).count();
+    let mut failed: Vec<(String, String)> = Vec::new();
     let mut done = 0usize;
     for (rel, is_dir) in &entries {
         let local_path = local_path_for(local_root, rel);
-        if *is_dir {
-            std::fs::create_dir_all(&local_path).map_err(|e| e.to_string())?;
+        let remote_path = remote_path_for(remote_root, rel);
+        // Chyba jedne polozky prenos NEukonci (drive `?`) - zapise se do
+        // souhrnu a pokracuje se dal.
+        let outcome = if *is_dir {
+            std::fs::create_dir_all(&local_path).map_err(|e| e.to_string())
         } else {
-            let remote_path = remote_path_for(remote_root, rel);
-            download_file(stream, &remote_path, &local_path)?;
+            download_file(stream, &remote_path, &local_path)
+        };
+        if let Err(e) = outcome {
+            failed.push((remote_path, e));
         }
         done += 1;
         let _ = event_tx.send(FtpEvent::DirProgress { done, total });
     }
-    Ok(total)
+    Ok((total_files.saturating_sub(failed.len()), total_files, failed))
 }
 
-fn upload_dir(stream: &mut RustlsFtpStream, local_root: &Path, remote_root: &str, event_tx: &mpsc::Sender<FtpEvent>) -> Result<usize, String> {
+fn upload_dir(
+    stream: &mut RustlsFtpStream,
+    local_root: &Path,
+    remote_root: &str,
+    event_tx: &mpsc::Sender<FtpEvent>,
+) -> Result<TransferSummary, String> {
     // Cilova slozka na serveru uz existovat muze - chyba se zamerne
     // ignoruje (stejne zjednoduseni "existujici cile se vzdy prepisuji"
     // jako u `termx-ssh::sftp::upload_dir`).
@@ -435,6 +502,8 @@ fn upload_dir(stream: &mut RustlsFtpStream, local_root: &Path, remote_root: &str
 
     let entries = collect_local_files(local_root)?;
     let total = entries.len();
+    let total_files = entries.iter().filter(|(_, d)| !*d).count();
+    let mut failed: Vec<(String, String)> = Vec::new();
     let mut done = 0usize;
     for (rel, is_dir) in &entries {
         let remote_path = remote_path_for(remote_root, rel);
@@ -442,10 +511,12 @@ fn upload_dir(stream: &mut RustlsFtpStream, local_root: &Path, remote_root: &str
             let _ = stream.mkdir(remote_path.as_str());
         } else {
             let local_path = local_path_for(local_root, rel);
-            upload_file(stream, &local_path, &remote_path)?;
+            if let Err(e) = upload_file(stream, &local_path, &remote_path) {
+                failed.push((local_path.display().to_string(), e));
+            }
         }
         done += 1;
         let _ = event_tx.send(FtpEvent::DirProgress { done, total });
     }
-    Ok(total)
+    Ok((total_files.saturating_sub(failed.len()), total_files, failed))
 }

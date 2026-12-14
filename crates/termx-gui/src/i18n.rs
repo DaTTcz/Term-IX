@@ -548,7 +548,7 @@ pub const CS: Strings = Strings {
     sftp_status_uploaded: "nahráno",
     btn_sftp_up: "Nahoru",
     btn_refresh: "Obnovit",
-    btn_sftp_upload: "Nahrát soubor",
+    btn_sftp_upload: "Nahrát soubory",
     btn_sftp_upload_folder: "Nahrát složku",
     sftp_transferring: "Přenáším",
     sftp_loading: "Načítám…",
@@ -820,7 +820,7 @@ pub const EN: Strings = Strings {
     sftp_status_uploaded: "uploaded",
     btn_sftp_up: "Up",
     btn_refresh: "Refresh",
-    btn_sftp_upload: "Upload file",
+    btn_sftp_upload: "Upload files",
     btn_sftp_upload_folder: "Upload folder",
     sftp_transferring: "Transferring",
     sftp_loading: "Loading…",
@@ -1039,17 +1039,53 @@ fn en_files(n: usize) -> &'static str {
 
 /// Hlaseni po dokonceni [`crate::app`] hromadneho stazeni cele slozky
 /// (`SftpEvent::DirDownloaded`, viz `sftp_browser.rs`).
-pub fn sftp_dir_downloaded(lang: Lang, count: usize, remote: &str, local: &str) -> String {
+pub fn sftp_dir_downloaded(lang: Lang, ok: usize, total: usize, failed: usize, remote: &str, local: &str) -> String {
+    let counts = transfer_counts(lang, ok, total, failed);
     match lang {
-        Lang::Cs => format!("staženo {count} {}: {remote} → {local}", cs_souboru(count)),
-        Lang::En => format!("downloaded {count} {}: {remote} → {local}", en_files(count)),
+        Lang::Cs => format!("staženo {counts}: {remote} → {local}"),
+        Lang::En => format!("downloaded {counts}: {remote} → {local}"),
     }
 }
 
-pub fn sftp_dir_uploaded(lang: Lang, count: usize, local: &str, remote: &str) -> String {
+pub fn sftp_dir_uploaded(lang: Lang, ok: usize, total: usize, failed: usize, local: &str, remote: &str) -> String {
+    let counts = transfer_counts(lang, ok, total, failed);
     match lang {
-        Lang::Cs => format!("nahráno {count} {}: {local} → {remote}", cs_souboru(count)),
-        Lang::En => format!("uploaded {count} {}: {local} → {remote}", en_files(count)),
+        Lang::Cs => format!("nahráno {counts}: {local} → {remote}"),
+        Lang::En => format!("uploaded {counts}: {local} → {remote}"),
+    }
+}
+
+/// Souhrn nahrani vice vybranych souboru (`UploadFiles`).
+pub fn files_uploaded(lang: Lang, ok: usize, total: usize, failed: usize, remote_dir: &str) -> String {
+    let counts = transfer_counts(lang, ok, total, failed);
+    match lang {
+        Lang::Cs => format!("nahráno {counts} do {remote_dir}"),
+        Lang::En => format!("uploaded {counts} to {remote_dir}"),
+    }
+}
+
+/// "95 ze 100 souborů – 5 selhalo" / "100 souborů" (kdyz nic neselhalo).
+fn transfer_counts(lang: Lang, ok: usize, total: usize, failed: usize) -> String {
+    match (lang, failed) {
+        (Lang::Cs, 0) => format!("{ok} {}", cs_souboru(ok)),
+        (Lang::Cs, _) => {
+            let verb = match failed {
+                1 => "selhal",
+                2..=4 => "selhaly",
+                _ => "selhalo",
+            };
+            format!("{ok} z {total} {} – {failed} {verb}", cs_souboru(total))
+        }
+        (Lang::En, 0) => format!("{ok} {}", en_files(ok)),
+        (Lang::En, _) => format!("{ok} of {total} {} – {failed} failed", en_files(total)),
+    }
+}
+
+/// Nadpis rozbalovaciho seznamu chyb hromadneho prenosu.
+pub fn transfer_failures_header(lang: Lang, n: usize) -> String {
+    match lang {
+        Lang::Cs => format!("Co se nepřeneslo ({n})"),
+        Lang::En => format!("Not transferred ({n})"),
     }
 }
 
@@ -1074,10 +1110,18 @@ pub fn confirm_delete_folder(lang: Lang, path: &str) -> String {
     }
 }
 
-pub fn confirm_delete_sftp_entry(lang: Lang, name: &str) -> String {
-    match lang {
-        Lang::Cs => format!("Opravdu smazat „{name}“ na serveru? Tuto akci nelze vrátit zpět."),
-        Lang::En => format!("Are you sure you want to delete “{name}” on the server? This action cannot be undone."),
+/// Slozka se maze vcetne obsahu (viz `SftpCommand::Delete`/`FtpCommand::Delete`),
+/// proto u ni potvrzeni vyslovne upozorni.
+pub fn confirm_delete_sftp_entry(lang: Lang, name: &str, is_dir: bool) -> String {
+    match (lang, is_dir) {
+        (Lang::Cs, false) => format!("Opravdu smazat „{name}“ na serveru? Tuto akci nelze vrátit zpět."),
+        (Lang::Cs, true) => {
+            format!("Opravdu smazat složku „{name}“ na serveru VČETNĚ CELÉHO OBSAHU? Tuto akci nelze vrátit zpět.")
+        }
+        (Lang::En, false) => format!("Are you sure you want to delete “{name}” on the server? This action cannot be undone."),
+        (Lang::En, true) => {
+            format!("Are you sure you want to delete the folder “{name}” on the server INCLUDING ALL ITS CONTENTS? This action cannot be undone.")
+        }
     }
 }
 

@@ -88,6 +88,10 @@ pub enum SftpCommand {
     /// Nahrat lokalni soubor `local` na vzdalenou cestu `remote`
     /// (aktualni slozka + jmeno lokalniho souboru, sestaveno v GUI).
     Upload { local: PathBuf, remote: String },
+    /// Nahrat vic vybranych souboru najednou - (lokalni soubor, vzdalena
+    /// cesta). Prubeh jako u slozky (`DirProgress`), na konci souhrn
+    /// `FilesUploaded`. `remote_dir` je cilova slozka (jen pro hlaseni).
+    UploadFiles { files: Vec<(PathBuf, String)>, remote_dir: String },
     /// Stahnout CELOU vzdalenou slozku `remote` (rekurzivne, vc.
     /// podslozek) do lokalni slozky `local` (uz vc. jmena stahovane
     /// slozky - `SftpBrowser` sklada `local` jako
@@ -104,11 +108,13 @@ pub enum SftpCommand {
     /// (`SftpBrowser` sklada `to` jako puvodni_slozka/novy_nazev), ale
     /// SFTP `rename` samo o sobe umi i presun mezi slozkami.
     Rename { from: String, to: String },
-    /// Smazat soubor (`is_dir == false`) nebo PRAZDNOU slozku
-    /// (`is_dir == true`) na dane absolutni ceste - SFTP protokol (stejne
-    /// jako POSIX `rmdir`) neumi smazat neprazdnou slozku rekurzivne,
-    /// takova operace jen skonci chybou (`SftpEvent::Error`), zadne
-    /// specialni osetreni tu neni potreba.
+    /// Smazat soubor (`is_dir == false`) nebo slozku VCETNE OBSAHU
+    /// (`is_dir == true`) na dane absolutni ceste. SFTP protokol (stejne
+    /// jako POSIX `rmdir`) umi smazat jen prazdnou slozku - puvodne tu
+    /// proto mazani neprazdne slozky koncilo holym "Failure: Failure"
+    /// serveru. Ted se nejdriv projde cely podstrom
+    /// (`collect_remote_tree`), smazou se soubory a pak slozky od
+    /// nejhlubsi. GUI pred tim zobrazi potvrzeni s upozornenim na obsah.
     Delete { path: String, is_dir: bool },
     /// Vytvorit novou PRAZDNOU slozku na dane absolutni ceste.
     Mkdir { path: String },
@@ -139,18 +145,20 @@ pub enum SftpEvent {
     Listing { path: String, entries: Vec<SftpEntry> },
     Downloaded { remote: String, local: PathBuf },
     Uploaded { local: PathBuf, remote: String },
-    /// Prubezny postup hromadneho prenosu slozky (`DownloadDir`/
-    /// `UploadDir`) - posila se po KAZDEM jednotlivem souboru (i po
-    /// tom, ktery selhal - viz `Error` poslane tesne pred tim), aby
-    /// `SftpBrowser` mohl zobrazit "done/total". Zamerne bez
-    /// bajtove/procentualni presnosti u jednotlivych velkych souboru -
-    /// viz rozhodnuti u zadani teto funkce.
+    /// Prubezny postup hromadneho prenosu (`DownloadDir`/`UploadDir`/
+    /// `UploadFiles`) - posila se po KAZDEM jednotlivem souboru (i po
+    /// tom, ktery selhal), aby `SftpBrowser` mohl zobrazit "done/total".
+    /// Zamerne bez bajtove/procentualni presnosti u velkych souboru.
     DirProgress { done: usize, total: usize },
-    /// Cely rekurzivni prenos slozky dokoncen (bez ohledu na to, jestli
-    /// nektere soubory cestou selhaly - ty uz byly ohlaseny jednotlive
-    /// pres `Error`) - `count` je celkovy pocet zpracovanych souboru.
-    DirDownloaded { remote: String, local: PathBuf, count: usize },
-    DirUploaded { local: PathBuf, remote: String, count: usize },
+    /// Hromadny prenos dokoncen - SOUHRN: `ok` z `total` souboru proslo,
+    /// `failed` = (cesta, chyba) tech, ktere selhaly. Jednotlive chyby se
+    /// behem prenosu zamerne NEposilaji jako `Error` (u stovek souboru
+    /// by se navzajem prepisovaly a nakonec je prepsala i zprava
+    /// o dokonceni) - GUI je ukaze najednou v souhrnu.
+    DirDownloaded { remote: String, local: PathBuf, ok: usize, total: usize, failed: Vec<(String, String)> },
+    DirUploaded { local: PathBuf, remote: String, ok: usize, total: usize, failed: Vec<(String, String)> },
+    /// Souhrn [`SftpCommand::UploadFiles`] - `remote_dir` je cilova slozka.
+    FilesUploaded { remote_dir: String, ok: usize, total: usize, failed: Vec<(String, String)> },
     /// Odpoved na [`SftpCommand::Rename`].
     Renamed { from: String, to: String },
     /// Odpoved na [`SftpCommand::Delete`].
@@ -244,8 +252,22 @@ async fn collect_remote_files(sftp: &SftpSession, remote_root: &str) -> anyhow::
 /// zamerne bez `spawn_blocking` - jde o lokalni disk, ne sit, takze i u
 /// vetsich stromu je to v ramci tohoto jednovlaknoveho runtime
 /// prijatelne kratke zablokovani).
-fn collect_local_files(local_root: &std::path::Path) -> anyhow::Result<Vec<(PathBuf, String)>> {
+///
+/// Vraci `(soubory, slozky)`: soubory jako (lokalni cesta, relativni
+/// cesta s "/"), slozky jako relativni cesty serazene podle hloubky
+/// (rodic vzdy pred potomkem) - aby `UploadDir` vytvoril i prazdne
+/// podslozky a ve spravnem poradi.
+fn collect_local_files(local_root: &std::path::Path) -> anyhow::Result<(Vec<(PathBuf, String)>, Vec<String>)> {
+    let rel_of = |path: &std::path::Path| {
+        path.strip_prefix(local_root)
+            .unwrap_or(path)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
     let mut files = Vec::new();
+    let mut rel_dirs = Vec::new();
     let mut dirs = vec![local_root.to_path_buf()];
 
     while let Some(dir) = dirs.pop() {
@@ -254,21 +276,55 @@ fn collect_local_files(local_root: &std::path::Path) -> anyhow::Result<Vec<(Path
             let path = entry.path();
             let file_type = entry.file_type()?;
             if file_type.is_dir() {
+                rel_dirs.push(rel_of(&path));
                 dirs.push(path);
             } else if file_type.is_file() {
-                let rel = path
-                    .strip_prefix(local_root)
-                    .unwrap_or(&path)
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                files.push((path, rel));
+                files.push((path.clone(), rel_of(&path)));
             }
         }
     }
+    rel_dirs.sort_by_key(|d| d.matches('/').count());
 
-    Ok(files)
+    Ok((files, rel_dirs))
+}
+
+/// Smaze vzdalenou slozku `root` VCETNE OBSAHU (viz `SftpCommand::Delete`).
+/// Projde podstrom (iterativne, stejne jako `collect_remote_files`),
+/// smaze vsechny soubory (vc. symlinku - ty se `remove_file` smazou samy,
+/// do slozky, na kterou ukazuji, se NEleze: `read_dir` vraci atributy
+/// odkazu, ne cile) a pak slozky od nejhlubsi po `root`.
+async fn remove_remote_tree(sftp: &SftpSession, root: &str) -> anyhow::Result<()> {
+    let mut files = Vec::new();
+    let mut all_dirs = vec![root.to_string()];
+    let mut stack = vec![root.to_string()];
+    while let Some(dir) = stack.pop() {
+        let read_dir = sftp
+            .read_dir(dir.as_str())
+            .await
+            .map_err(|e| anyhow::anyhow!("nelze vypsat „{dir}“: {e}"))?;
+        for entry in read_dir {
+            let name = entry.file_name();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let full = join_remote(&dir, &name);
+            if entry.metadata().is_dir() {
+                all_dirs.push(full.clone());
+                stack.push(full);
+            } else {
+                files.push(full);
+            }
+        }
+    }
+    for f in &files {
+        sftp.remove_file(f.as_str()).await.map_err(|e| anyhow::anyhow!("nelze smazat „{f}“: {e}"))?;
+    }
+    // Nejhlubsi slozky prvni (vic "/" = hloubeji), `root` posledni.
+    all_dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+    for d in &all_dirs {
+        sftp.remove_dir(d.as_str()).await.map_err(|e| anyhow::anyhow!("nelze smazat složku „{d}“: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Prihlaseni privatnim klicem - lokalni kopie `session.rs::authenticate_private_key`
@@ -426,9 +482,26 @@ async fn run_sftp_session(
                     let _ = event_tx.send(SftpEvent::Error(format!("čtení „{}“ selhalo: {e}", local.display())));
                 }
             },
+            SftpCommand::UploadFiles { files, remote_dir } => {
+                let total = files.len();
+                let mut failed: Vec<(String, String)> = Vec::new();
+                for (idx, (local, remote)) in files.iter().enumerate() {
+                    let outcome = match std::fs::read(local) {
+                        Ok(data) => write_remote_file(&sftp, remote.as_str(), &data).await.map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    if let Err(e) = outcome {
+                        failed.push((local.display().to_string(), e));
+                    }
+                    let _ = event_tx.send(SftpEvent::DirProgress { done: idx + 1, total });
+                }
+                let ok = total - failed.len();
+                let _ = event_tx.send(SftpEvent::FilesUploaded { remote_dir, ok, total, failed });
+            }
             SftpCommand::DownloadDir { remote, local } => match collect_remote_files(&sftp, &remote).await {
                 Ok(files) => {
                     let total = files.len();
+                    let mut failed: Vec<(String, String)> = Vec::new();
                     for (idx, (remote_path, rel_path)) in files.iter().enumerate() {
                         let mut local_path = local.clone();
                         for part in rel_path.split('/') {
@@ -448,46 +521,51 @@ async fn run_sftp_session(
                             Err(e) => Err(e),
                         };
                         if let Err(e) = outcome {
-                            let _ = event_tx.send(SftpEvent::Error(format!("stažení „{remote_path}“ selhalo: {e}")));
+                            failed.push((remote_path.clone(), e.to_string()));
                         }
                         let _ = event_tx.send(SftpEvent::DirProgress { done: idx + 1, total });
                     }
-                    let _ = event_tx.send(SftpEvent::DirDownloaded { remote, local, count: total });
+                    let ok = total - failed.len();
+                    let _ = event_tx.send(SftpEvent::DirDownloaded { remote, local, ok, total, failed });
                 }
                 Err(e) => {
                     let _ = event_tx.send(SftpEvent::Error(format!("nelze projít „{remote}“: {e}")));
                 }
             },
             SftpCommand::UploadDir { local, remote } => match collect_local_files(&local) {
-                Ok(files) => {
+                Ok((files, dirs)) => {
                     let total = files.len();
-                    let mut created_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    // OPRAVA: drive se vytvarely jen PODslozky - samotna
+                    // nahravana slozka (`remote`) ne, takze soubory primo
+                    // v ni nemely kam zapsat (kazdy skoncil chybou) a
+                    // "nahrana" slozka na serveru vubec nebyla. Ted se
+                    // nejdriv vytvori ona a pak vsechny podslozky (vc.
+                    // prazdnych), vzdy rodic pred potomkem - `dirs` jsou
+                    // serazene podle hloubky (SFTP nema "mkdir -p").
+                    // Chyba "uz existuje" se zamerne ignoruje (existujici
+                    // cil se doplni/prepise); jinou chybu ohlasi az zapis
+                    // souboru, ktery do ni miri.
+                    let _ = sftp.create_dir(remote.as_str()).await;
+                    for rel_dir in &dirs {
+                        let remote_dir = join_remote(&remote, rel_dir);
+                        let _ = sftp.create_dir(remote_dir.as_str()).await;
+                    }
+                    let mut failed: Vec<(String, String)> = Vec::new();
                     for (idx, (local_path, rel_path)) in files.iter().enumerate() {
                         let remote_path = join_remote(&remote, rel_path);
-                        // Chybejici vzdalene podslozky prubezne vytvorit
-                        // (SFTP nema "mkdir -p") - chyby ("uz existuje")
-                        // se zamerne ignoruji, resi to `created_dirs`
-                        // hlavne kvuli tomu, aby se stejna slozka
-                        // nezkousela vytvaret znovu pro kazdy soubor v ni.
-                        if let Some(slash) = rel_path.rfind('/') {
-                            let mut acc = remote.clone();
-                            for part in rel_path[..slash].split('/') {
-                                acc = join_remote(&acc, part);
-                                if created_dirs.insert(acc.clone()) {
-                                    let _ = sftp.create_dir(acc.as_str()).await;
-                                }
-                            }
-                        }
                         let outcome = match std::fs::read(local_path) {
                             Ok(data) => write_remote_file(&sftp, remote_path.as_str(), &data).await.map_err(|e| anyhow::anyhow!("{e}")),
                             Err(e) => Err(anyhow::anyhow!("{e}")),
                         };
                         if let Err(e) = outcome {
-                            let _ = event_tx.send(SftpEvent::Error(format!("nahrání „{remote_path}“ selhalo: {e}")));
+                            failed.push((local_path.display().to_string(), e.to_string()));
                         }
                         let _ = event_tx.send(SftpEvent::DirProgress { done: idx + 1, total });
                     }
-                    let _ = event_tx.send(SftpEvent::DirUploaded { local, remote, count: total });
+                    // Souhrn vc. seznamu chyb - drive kazdou chybu prepsala
+                    // zprava "Nahráno" a vypadalo to, ze vse proslo.
+                    let ok = total - failed.len();
+                    let _ = event_tx.send(SftpEvent::DirUploaded { local, remote, ok, total, failed });
                 }
                 Err(e) => {
                     let _ = event_tx.send(SftpEvent::Error(format!("nelze projít „{}“: {e}", local.display())));
@@ -502,8 +580,11 @@ async fn run_sftp_session(
                 }
             },
             SftpCommand::Delete { path, is_dir } => {
-                let result =
-                    if is_dir { sftp.remove_dir(path.as_str()).await } else { sftp.remove_file(path.as_str()).await };
+                let result = if is_dir {
+                    remove_remote_tree(&sftp, &path).await
+                } else {
+                    sftp.remove_file(path.as_str()).await.map_err(|e| anyhow::anyhow!("{e}"))
+                };
                 match result {
                     Ok(()) => {
                         let _ = event_tx.send(SftpEvent::Deleted { path });

@@ -41,8 +41,9 @@ enum StatusMsg {
     Error(String),
     Downloaded { remote: String, local: PathBuf },
     Uploaded { local: PathBuf, remote: String },
-    DirDownloaded { remote: String, local: PathBuf, count: usize },
-    DirUploaded { local: PathBuf, remote: String, count: usize },
+    DirDownloaded { remote: String, local: PathBuf, ok: usize, total: usize, failed: Vec<(String, String)> },
+    DirUploaded { local: PathBuf, remote: String, ok: usize, total: usize, failed: Vec<(String, String)> },
+    FilesUploaded { remote_dir: String, ok: usize, total: usize, failed: Vec<(String, String)> },
     Renamed { from: String, to: String },
     Deleted { path: String },
     Created { path: String },
@@ -125,13 +126,18 @@ impl FtpBrowser {
                 Ok(FtpEvent::DirProgress { done, total }) => {
                     self.progress = Some((done, total));
                 }
-                Ok(FtpEvent::DirDownloaded { remote, local, count }) => {
+                Ok(FtpEvent::DirDownloaded { remote, local, ok, total, failed }) => {
                     self.progress = None;
-                    self.status = Some(StatusMsg::DirDownloaded { remote, local, count });
+                    self.status = Some(StatusMsg::DirDownloaded { remote, local, ok, total, failed });
                 }
-                Ok(FtpEvent::DirUploaded { local, remote, count }) => {
+                Ok(FtpEvent::FilesUploaded { remote_dir, ok, total, failed }) => {
                     self.progress = None;
-                    self.status = Some(StatusMsg::DirUploaded { local, remote, count });
+                    self.status = Some(StatusMsg::FilesUploaded { remote_dir, ok, total, failed });
+                    self.request_list(self.current_path.clone());
+                }
+                Ok(FtpEvent::DirUploaded { local, remote, ok, total, failed }) => {
+                    self.progress = None;
+                    self.status = Some(StatusMsg::DirUploaded { local, remote, ok, total, failed });
                     self.request_list(self.current_path.clone());
                 }
                 Ok(FtpEvent::Renamed { from, to }) => {
@@ -178,11 +184,14 @@ impl FtpBrowser {
             StatusMsg::Uploaded { local, remote } => {
                 Some(format!("{}: {} → {}", tr.sftp_status_uploaded, local.display(), remote))
             }
-            StatusMsg::DirDownloaded { remote, local, count } => {
-                Some(i18n::sftp_dir_downloaded(lang, *count, remote, &local.display().to_string()))
+            StatusMsg::DirDownloaded { remote, local, ok, total, failed } => {
+                Some(i18n::sftp_dir_downloaded(lang, *ok, *total, failed.len(), remote, &local.display().to_string()))
             }
-            StatusMsg::DirUploaded { local, remote, count } => {
-                Some(i18n::sftp_dir_uploaded(lang, *count, &local.display().to_string(), remote))
+            StatusMsg::DirUploaded { local, remote, ok, total, failed } => {
+                Some(i18n::sftp_dir_uploaded(lang, *ok, *total, failed.len(), &local.display().to_string(), remote))
+            }
+            StatusMsg::FilesUploaded { remote_dir, ok, total, failed } => {
+                Some(i18n::files_uploaded(lang, *ok, *total, failed.len(), remote_dir))
             }
             StatusMsg::Renamed { from, to } => Some(format!("{}: {} → {}", tr.sftp_status_renamed, from, to)),
             StatusMsg::Deleted { path } => Some(format!("{}: {}", tr.sftp_status_deleted, path)),
@@ -267,12 +276,26 @@ impl FtpBrowser {
                 navigate_to = Some(self.current_path.clone());
             }
             if icon_text_button(ui, ToolbarIcon::UploadFile, tr.btn_sftp_upload, true).clicked() {
-                if let Some(local) = rfd::FileDialog::new().pick_file() {
-                    let file_name = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    if !file_name.is_empty() {
+                // Vic souboru najednou (Ctrl/Shift v dialogu) - kazdy jde
+                // jako samostatny `Upload`, server je zpracuje postupne.
+                let mut files: Vec<(PathBuf, String)> = rfd::FileDialog::new()
+                    .pick_files()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|local| {
+                        let file_name = local.file_name()?.to_string_lossy().into_owned();
                         let remote = join_remote(&self.current_path, &file_name);
-                        let _ = self.handle.cmd_tx.send(FtpCommand::Upload { local, remote });
-                    }
+                        Some((local, remote))
+                    })
+                    .collect();
+                // Jeden soubor = puvodni `Upload` (hlaseni s cestou), vic
+                // = `UploadFiles` s prubehem a souhrnem na konci.
+                if files.len() == 1 {
+                    let (local, remote) = files.remove(0);
+                    let _ = self.handle.cmd_tx.send(FtpCommand::Upload { local, remote });
+                } else if !files.is_empty() {
+                    let remote_dir = self.current_path.clone();
+                    let _ = self.handle.cmd_tx.send(FtpCommand::UploadFiles { files, remote_dir });
                 }
             }
             if icon_text_button(ui, ToolbarIcon::UploadFolder, tr.btn_sftp_upload_folder, true).clicked() {
@@ -308,13 +331,36 @@ impl FtpBrowser {
         } else if let Some(status) = &status_text {
             ui.add_space(4.0);
             let is_error = matches!(self.status, Some(StatusMsg::Error(_)));
+            // Hromadny prenos, ve kterem neco selhalo: oranzova + seznam
+            // toho, co se nepreneslo (rozbalovaci, at u stovek chyb
+            // nezabere cely panel).
+            let failed: &[(String, String)] = match &self.status {
+                Some(StatusMsg::DirDownloaded { failed, .. })
+                | Some(StatusMsg::DirUploaded { failed, .. })
+                | Some(StatusMsg::FilesUploaded { failed, .. }) => failed,
+                _ => &[],
+            };
             let color = if is_error {
                 egui::Color32::from_rgb(0xe0, 0x6c, 0x6c)
+            } else if !failed.is_empty() {
+                egui::Color32::from_rgb(0xe6, 0xa2, 0x4a)
             } else {
                 egui::Color32::from_rgb(0x6c, 0xba, 0x7e)
             };
             ui.group(|ui| {
                 ui.colored_label(color, egui::RichText::new(status).strong());
+                if !failed.is_empty() {
+                    egui::CollapsingHeader::new(i18n::transfer_failures_header(lang, failed.len()))
+                        .id_salt("transfer_failures")
+                        .default_open(failed.len() <= 5)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical().max_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
+                                for (path, err) in failed {
+                                    ui.label(egui::RichText::new(format!("{path}: {err}")).small().monospace());
+                                }
+                            });
+                        });
+                }
             });
         }
         ui.add_space(6.0);
@@ -502,7 +548,7 @@ impl FtpBrowser {
             .current_pos(ui.ctx().screen_rect().center())
             .open(&mut open)
             .show(ui.ctx(), |ui| {
-                ui.label(i18n::confirm_delete_sftp_entry(lang, &name));
+                ui.label(i18n::confirm_delete_sftp_entry(lang, &name, is_dir));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button(tr.btn_delete).clicked() {
